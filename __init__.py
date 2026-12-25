@@ -140,7 +140,7 @@ class AceStepExtract:
                 "steps": (
                     "INT",
                     {
-                        "default": 50,
+                        "default": 12,
                         "min": 1,
                         "max": 200,
                     },
@@ -148,7 +148,7 @@ class AceStepExtract:
                 "cfg": (
                     "FLOAT",
                     {
-                        "default": 7.0,
+                        "default": 2.0,
                         "min": 0.0,
                         "max": 30.0,
                         "step": 0.1,
@@ -245,10 +245,36 @@ class AceStepExtract:
         instruction = f"Extract the {track.upper()} track from the audio:"
 
         tokens = clip.tokenize(
-            instruction,
+            "",
             lyrics="",
             duration=duration,
             generate_audio_codes=False,
+        )
+
+        dit_tokenizer = getattr(clip.tokenizer, "qwen3_06b", None)
+        if dit_tokenizer is None:
+            raise RuntimeError(
+                "ACE-Step 1.5 CLIP tokenizer does not expose its qwen3_06b tokenizer."
+            )
+        if not isinstance(tokens, dict) or "qwen3_06b" not in tokens:
+            raise RuntimeError(
+                "ACE-Step 1.5 CLIP tokenizer returned unexpected conditioning tokens."
+            )
+
+        dit_prompt = (
+            f"# Instruction\n{instruction}\n\n"
+            "# Caption\n\n\n"
+            "# Metas\n"
+            "- bpm: N/A\n"
+            "- timesignature: N/A\n"
+            "- keyscale: N/A\n"
+            f"- duration: {int(duration)} seconds\n"
+            "<|endoftext|>\n"
+        )
+        tokens["qwen3_06b"] = dit_tokenizer.tokenize_with_weights(
+            dit_prompt,
+            disable_weights=True,
+            duration=duration,
         )
 
         positive = clip.encode_from_tokens_scheduled(tokens)
