@@ -1,0 +1,19 @@
+[project]
+name = "aceStep1-5-extract"
+description = "todo"
+version = "1.0.0"
+license = {file = "LICENSE"} 
+
+[project.urls]
+Repository = "https://github.com/Sean-Bradley/AceStep1-5-Extract"
+#  Used by Comfy Registry https://registry.comfy.org
+Documentation = "https://github.com/Sean-Bradley/AceStep1-5-Extract/wiki"
+"Bug Tracker" = "https://github.com/Sean-Bradley/AceStep1-5-Extract/issues"
+
+[tool.comfy]
+PublisherId = "sbcode"
+DisplayName = "AceStep 1.5 Extract"
+Icon = "https://avatars.githubusercontent.com/u/59069470"
+includes = [] 
+# "requires-comfyui" = ">=1.0.0"  # ComfyUI version compatibility
+
