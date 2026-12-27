@@ -1,18 +1,18 @@
 [project]
-name = "aceStep1-5-extract"
-description = "todo"
+name = "sbcode-ace-step"
+description = "SBCODE Nodes for ACE-Step"
 version = "1.0.0"
 license = {file = "LICENSE"} 
 
 [project.urls]
-Repository = "https://github.com/Sean-Bradley/AceStep1-5-Extract"
+Repository = "https://github.com/Sean-Bradley/SBCODE ACE-Step"
 #  Used by Comfy Registry https://registry.comfy.org
-Documentation = "https://github.com/Sean-Bradley/AceStep1-5-Extract/wiki"
-"Bug Tracker" = "https://github.com/Sean-Bradley/AceStep1-5-Extract/issues"
+Documentation = "https://github.com/Sean-Bradley/SBCODE ACE-Step/wiki"
+"Bug Tracker" = "https://github.com/Sean-Bradley/SBCODE ACE-Step/issues"
 
 [tool.comfy]
 PublisherId = "sbcode"
-DisplayName = "AceStep 1.5 Extract"
+DisplayName = "SBCODE ACE-Step"
 Icon = "https://avatars.githubusercontent.com/u/59069470"
 includes = [] 
 # "requires-comfyui" = ">=1.0.0"  # ComfyUI version compatibility

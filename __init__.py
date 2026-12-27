@@ -1,5 +1,5 @@
 """
-ACE-Step 1.5 Extract
+SBCODE ACE-Step
 -------------------
 
 Instrument extraction using ComfyUI's existing ACE-Step 1.5:
@@ -29,7 +29,7 @@ import comfy.model_management
 import comfy.sample
 import folder_paths
 import server
-from comfy_api.latest import UI
+from comfy_api.latest import IO, UI
 
 TRACKS = [
     "vocals",
@@ -47,6 +47,8 @@ TRACKS = [
 ]
 
 NORMALIZATION_PEAK = 10 ** (-1 / 20)
+VAE_ENCODE_TILE_SIZE_SAMPLES = 256 * 2048
+VAE_ENCODE_TILE_OVERLAP_SAMPLES = 64 * 2048
 
 
 def _normalize_preview_audio(source_path, output_path):
@@ -431,7 +433,20 @@ class AceStepExtract:
         # Encode original audio with ACE-Step VAE
         # -----------------------------------------------------
 
-        source_latent = vae.encode(waveform.movedim(1, -1))
+        vae_latent_dim = getattr(vae, "latent_dim", None)
+        if vae_latent_dim != 1:
+            raise ValueError(
+                "Tiled ACE-Step encoding requires a 1-D audio VAE "
+                f"(received latent_dim={vae_latent_dim!r})."
+            )
+
+        source_latent = vae.encode_tiled(
+            waveform.movedim(1, -1),
+            tile_x=VAE_ENCODE_TILE_SIZE_SAMPLES,
+            # The 1-D dispatcher requires tile_y, then discards it.
+            tile_y=1,
+            overlap=VAE_ENCODE_TILE_OVERLAP_SAMPLES,
+        )
 
         print_audio_level("Original input", waveform)
 
@@ -795,6 +810,148 @@ class AceStepPreviewAudio:
         return {"ui": preview, "result": (output_audio,)}
 
 
+class AceStepMergeAudio(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        audio_inputs = IO.Autogrow.TemplateNames(
+            IO.Audio.Input("audio"),
+            names=[f"audio{i}" for i in range(1, 101)],
+            min=2,
+        )
+        return IO.Schema(
+            node_id="AceStepMergeAudio",
+            display_name="Merge Audio (Multi-Input)",
+            search_aliases=["mix audio", "overlay audio", "merge tracks"],
+            description=(
+                "Overlays up to 100 audio tracks. The first input sets the "
+                "output duration; shorter tracks are padded and longer tracks "
+                "are trimmed."
+            ),
+            category="SBCODE/Audio",
+            inputs=[
+                IO.Autogrow.Input(
+                    "audios",
+                    template=audio_inputs,
+                    tooltip=(
+                        "Connect at least two audio inputs. Connecting the last "
+                        "slot adds another input, up to 100 total."
+                    ),
+                ),
+                IO.Combo.Input(
+                    "merge_method",
+                    options=["add", "mean", "subtract", "multiply"],
+                    default="add",
+                    tooltip=(
+                        "The operation applied to the aligned waveforms. Mean "
+                        "averages all connected non-empty tracks equally."
+                    ),
+                ),
+            ],
+            outputs=[IO.Audio.Output(display_name="audio")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        audios: IO.Autogrow.Type,
+        merge_method: str,
+    ) -> IO.NodeOutput:
+        audio_values = [
+            audio
+            for _, audio in sorted(
+                audios.items(),
+                key=lambda item: int(item[0].rsplit("audio", 1)[-1]),
+            )
+            if audio is not None
+        ]
+        if not audio_values:
+            return IO.NodeOutput(None)
+
+        if merge_method not in {"add", "mean", "subtract", "multiply"}:
+            raise ValueError(f"Unsupported audio merge method: {merge_method}")
+
+        tracks = []
+        for index, audio in enumerate(audio_values, start=1):
+            if not isinstance(audio, dict):
+                raise TypeError(f"Audio input {index} must be an AUDIO dictionary.")
+
+            waveform = audio.get("waveform")
+            sample_rate = audio.get("sample_rate")
+            if not isinstance(waveform, torch.Tensor):
+                raise TypeError(f"Audio input {index} must contain a waveform tensor.")
+            if waveform.ndim != 3:
+                raise ValueError(
+                    f"Audio input {index} must have shape [B, C, T]; "
+                    f"received {tuple(waveform.shape)}."
+                )
+            if not isinstance(sample_rate, int) or sample_rate <= 0:
+                raise ValueError(
+                    f"Audio input {index} must have a positive integer sample rate."
+                )
+            tracks.append((waveform, sample_rate, audio))
+
+        if tracks[0][0].shape[-1] == 0:
+            return IO.NodeOutput(tracks[0][2])
+
+        tracks = [track for track in tracks if track[0].shape[-1] > 0]
+        if len(tracks) == 1:
+            return IO.NodeOutput(tracks[0][2])
+
+        output_sample_rate = max(track[1] for track in tracks)
+        resampled_waveforms = []
+        for index, (waveform, sample_rate, _) in enumerate(tracks, start=1):
+            if sample_rate != output_sample_rate:
+                logging.info(
+                    "Multi-input audio merge: resampling input %s from %sHz to %sHz.",
+                    index,
+                    sample_rate,
+                    output_sample_rate,
+                )
+                waveform = comfy.audio.resample(
+                    waveform,
+                    sample_rate,
+                    output_sample_rate,
+                )
+            resampled_waveforms.append(waveform)
+
+        target_length = resampled_waveforms[0].shape[-1]
+        aligned_waveforms = [resampled_waveforms[0]]
+        for waveform in resampled_waveforms[1:]:
+            length = waveform.shape[-1]
+            if length > target_length:
+                waveform = waveform[..., :target_length]
+            elif length < target_length:
+                pad_shape = list(waveform.shape)
+                pad_shape[-1] = target_length - length
+                padding = torch.zeros(
+                    pad_shape,
+                    dtype=waveform.dtype,
+                    device=waveform.device,
+                )
+                waveform = torch.cat((waveform, padding), dim=-1)
+            aligned_waveforms.append(waveform)
+
+        waveform = aligned_waveforms[0]
+        for next_waveform in aligned_waveforms[1:]:
+            if merge_method in {"add", "mean"}:
+                waveform = waveform + next_waveform
+            elif merge_method == "subtract":
+                waveform = waveform - next_waveform
+            else:
+                waveform = waveform * next_waveform
+
+        if merge_method == "mean":
+            waveform = waveform / len(aligned_waveforms)
+
+        peak = waveform.abs().max()
+        if peak > 1.0:
+            waveform = waveform / peak
+
+        return IO.NodeOutput(
+            {"waveform": waveform, "sample_rate": output_sample_rate}
+        )
+
+
 # -------------------------------------------------------------
 # ComfyUI node registration
 # -------------------------------------------------------------
@@ -802,11 +959,13 @@ class AceStepPreviewAudio:
 NODE_CLASS_MAPPINGS = {
     "AceStepExtract": AceStepExtract,
     "AceStepPreviewAudio": AceStepPreviewAudio,
+    "AceStepMergeAudio": AceStepMergeAudio,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "AceStepExtract": "ACE-Step 1.5 Extract",
     "AceStepPreviewAudio": "Synchronized Audio Preview",
+    "AceStepMergeAudio": "Merge Audio (Multi-Input)",
 }
 
 WEB_DIRECTORY = "./web"
