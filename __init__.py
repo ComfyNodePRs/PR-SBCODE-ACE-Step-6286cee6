@@ -13,12 +13,23 @@ This version keeps the original source audio latent separate from
 the reference-audio conditioning path.
 """
 
+import asyncio
+import json
+import logging
 import math
+import os
+import shutil
+
+import av
 import torch
+from aiohttp import web
 
 import comfy.audio
 import comfy.model_management
 import comfy.sample
+import folder_paths
+import server
+from comfy_api.latest import UI
 
 TRACKS = [
     "vocals",
@@ -32,8 +43,162 @@ TRACKS = [
     "synth",
     "fx",
     "brass",
-    "woodwinds",
+    "woodwinds"
 ]
+
+NORMALIZATION_PEAK = 10 ** (-1 / 20)
+
+
+def _normalize_preview_audio(source_path, output_path):
+    with av.open(source_path, mode="r") as source:
+        if not source.streams.audio:
+            raise OSError("Preview file does not contain an audio stream.")
+
+        stream = source.streams.audio[0]
+        sample_rate = stream.codec_context.sample_rate
+        channels = stream.channels
+        layout = {1: "mono", 2: "stereo"}.get(channels)
+        if not sample_rate or layout is None:
+            raise OSError("Preview audio has an unsupported format.")
+
+        resampler = av.AudioResampler(
+            format="fltp",
+            layout=layout,
+            rate=sample_rate,
+        )
+        frames = []
+        for frame in source.decode(streams=stream.index):
+            frames.extend(resampler.resample(frame))
+        frames.extend(resampler.resample(None))
+
+    if not frames:
+        raise OSError("Preview file does not contain decodable audio.")
+
+    waveform = torch.cat(
+        [torch.from_numpy(frame.to_ndarray()) for frame in frames],
+        dim=1,
+    )
+    peak = waveform.abs().max().item()
+    if peak > 0:
+        waveform.mul_(NORMALIZATION_PEAK / peak)
+
+    with av.open(output_path, mode="w", format="flac") as output:
+        output_stream = output.add_stream("flac", rate=sample_rate, layout=layout)
+        output_frame = av.AudioFrame.from_ndarray(
+            waveform.movedim(0, 1).reshape(1, -1).float().numpy(),
+            format="flt",
+            layout=layout,
+        )
+        output_frame.sample_rate = sample_rate
+        output_frame.pts = 0
+        output.mux(output_stream.encode(output_frame))
+        output.mux(output_stream.encode(None))
+
+
+def _save_preview_audio_to_output(filename, subfolder, normalize=False):
+    if (
+        not isinstance(filename, str)
+        or not filename.lower().endswith(".flac")
+        or os.path.basename(filename) != filename
+        or "/" in filename
+        or "\\" in filename
+    ):
+        raise ValueError("Invalid preview audio filename.")
+    if not isinstance(subfolder, str) or not isinstance(normalize, bool):
+        raise ValueError("Invalid preview audio subfolder.")
+
+    source_name = os.path.join(subfolder, filename) if subfolder else filename
+    source_path = folder_paths.get_annotated_filepath(f"{source_name} [temp]")
+    output_directory = folder_paths.get_output_directory()
+
+    for _ in range(100):
+        output_folder, prefix, counter, output_subfolder, _ = (
+            folder_paths.get_save_image_path("audio/stem", output_directory)
+        )
+        output_filename = f"{prefix}_{counter}.flac"
+        output_path = os.path.join(output_folder, output_filename)
+        if normalize:
+            reserved = False
+            saved = False
+            try:
+                with open(output_path, "xb"):
+                    reserved = True
+                _normalize_preview_audio(source_path, output_path)
+                saved = True
+            except FileExistsError:
+                if not reserved:
+                    continue
+                raise
+            finally:
+                if reserved and not saved and os.path.exists(output_path):
+                    try:
+                        os.remove(output_path)
+                    except OSError:
+                        logging.exception(
+                            "Failed to remove incomplete normalized preview."
+                        )
+        else:
+            with open(source_path, "rb") as source:
+                created = False
+                try:
+                    with open(output_path, "xb") as destination:
+                        created = True
+                        shutil.copyfileobj(source, destination)
+                except FileExistsError:
+                    continue
+                except OSError:
+                    if created:
+                        os.remove(output_path)
+                    raise
+
+        return {
+            "filename": output_filename,
+            "subfolder": output_subfolder,
+            "type": "output",
+        }
+
+    raise FileExistsError("Could not allocate a unique output audio filename.")
+
+
+@server.PromptServer.instance.routes.post("/ace_step_extract/save_preview_audio")
+async def save_preview_audio(request):
+    try:
+        payload = json.loads(await request.read())
+    except ValueError:
+        return web.json_response({"error": "Invalid save request."}, status=400)
+
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "Invalid save request."}, status=400)
+
+    filename = payload.get("filename")
+    subfolder = payload.get("subfolder", "")
+    normalize = payload.get("normalize", False)
+    if (
+        not isinstance(filename, str)
+        or not isinstance(subfolder, str)
+        or not isinstance(normalize, bool)
+    ):
+        return web.json_response({"error": "Invalid preview audio reference."}, status=400)
+
+    try:
+        result = await asyncio.to_thread(
+            _save_preview_audio_to_output, filename, subfolder, normalize
+        )
+    except FileNotFoundError:
+        return web.json_response(
+            {"error": "Preview audio is no longer available. Run the preview again."},
+            status=404,
+        )
+    except ValueError:
+        return web.json_response({"error": "Invalid preview audio path."}, status=400)
+    except (OSError, RuntimeError, av.error.FFmpegError):
+        logging.exception("Failed to save synchronized audio preview.")
+        return web.json_response(
+            {"error": "Could not save the preview audio."}, status=500
+        )
+
+    return web.json_response(result)
+
 
 def print_audio_level(label, waveform):
     waveform = waveform.detach().float()
@@ -49,6 +214,44 @@ def print_audio_level(label, waveform):
         f"Peak={db_peak:.2f} dBFS, "
         f"RMS={db_rms:.2f} dBFS"
     )
+
+
+def diagnose_ace_clip(clip):
+    print("[ACE QWEN CLIP DIAGNOSTIC]")
+
+    clip_encoder = getattr(clip, "cond_stage_model", None)
+    qwen_encoder = getattr(clip_encoder, "qwen3_06b", None)
+    if qwen_encoder is None:
+        print("[ACE QWEN CLIP MODEL] Not exposed by the CLIP object.")
+    else:
+        print("[ACE QWEN CLIP MODEL]", type(qwen_encoder).__name__)
+
+    clip_patcher = getattr(clip, "patcher", None)
+    cached_init = getattr(clip_patcher, "cached_patcher_init", None)
+    if not isinstance(cached_init, tuple) or len(cached_init) < 2:
+        print("[ACE QWEN CLIP FILE] Unknown: cached loader information unavailable.")
+        return
+
+    loader = cached_init[0]
+    loader_args = cached_init[1]
+    if not isinstance(loader_args, (tuple, list)) or not loader_args:
+        print("[ACE QWEN CLIP FILE] Unknown: cached loader arguments unavailable.")
+        return
+
+    checkpoint_paths = loader_args[0]
+    if isinstance(checkpoint_paths, str):
+        checkpoint_paths = [checkpoint_paths]
+    if not isinstance(checkpoint_paths, (tuple, list)) or not checkpoint_paths:
+        print("[ACE QWEN CLIP FILE] Unknown: no checkpoint paths in loader metadata.")
+        return
+
+    print(
+        "[ACE QWEN CLIP LOADER]",
+        getattr(loader, "__name__", type(loader).__name__),
+    )
+    for path in checkpoint_paths:
+        print("[ACE QWEN CLIP FILE]", path)
+
 
 def diagnose_ace_model(model, model_wrapper, diffusion_model):
     print("\n" + "=" * 60)
@@ -140,7 +343,7 @@ class AceStepExtract:
                 "steps": (
                     "INT",
                     {
-                        "default": 12,
+                        "default": 2,
                         "min": 1,
                         "max": 200,
                     },
@@ -174,6 +377,7 @@ class AceStepExtract:
     def extract(self, model, clip, vae, audio, track, steps, cfg, seed):
 
         print("[ACE-Step Extract] Starting extraction")
+        diagnose_ace_clip(clip)
 
         # -----------------------------------------------------
         # Validate input audio
@@ -192,13 +396,20 @@ class AceStepExtract:
             raise ValueError(
                 f"Expected waveform shape [B, C, T]. Received {waveform.shape}"
             )
+        if waveform.shape[1] == 0:
+            raise ValueError("Source audio must contain at least one channel.")
 
         if track not in TRACKS:
             raise ValueError(f"Unsupported track: {track}")
 
         # -----------------------------------------------------
-        # Resample source audio if required
+        # Normalize source audio for ACE-Step
         # -----------------------------------------------------
+
+        if waveform.shape[1] == 1:
+            waveform = torch.cat((waveform, waveform), dim=1)
+        else:
+            waveform = waveform[:, :2, :]
 
         vae_sample_rate = getattr(
             vae,
@@ -213,6 +424,7 @@ class AceStepExtract:
                 vae_sample_rate,
             )
 
+        waveform = waveform.clamp(-1.0, 1.0)
         duration = waveform.shape[-1] / vae_sample_rate
 
         # -----------------------------------------------------
@@ -223,7 +435,12 @@ class AceStepExtract:
 
         print_audio_level("Original input", waveform)
 
-        source_reconstruction = vae.decode(source_latent).movedim(-1, 1)
+        source_reconstruction = vae.decode_tiled(
+            source_latent,
+            tile_x=512,
+            tile_y=512,
+            overlap=64,
+        ).movedim(-1, 1)
 
         print_audio_level("VAE reconstruction", source_reconstruction)
 
@@ -243,6 +460,9 @@ class AceStepExtract:
         # -----------------------------------------------------
 
         instruction = f"Extract the {track.upper()} track from the audio:"
+        #instruction = f"Extract the {track.upper()} track from the audio: Focus on the lead guitar, including feedback and sustained sliding notes."
+        #instruction = f"Extract the {track.upper()} track from the audio: Focus on the slide guitar, including bottleneck and sustained sliding notes."
+        #instruction = f"Extract only the {track.upper()} track from this audio and make everything else silent."
 
         tokens = clip.tokenize(
             "",
@@ -297,8 +517,14 @@ class AceStepExtract:
 
         model_wrapper = patched_model.model
         diffusion_model = model_wrapper.diffusion_model
-
-        original_prepare_condition = diffusion_model.prepare_condition
+        prepare_condition_patch = "diffusion_model.prepare_condition"
+        original_prepare_condition = model.object_patches.get(
+            prepare_condition_patch,
+            model.object_patches_backup.get(
+                prepare_condition_patch,
+                diffusion_model.prepare_condition,
+            ),
+        )
 
         model_variant = diagnose_ace_model(
             patched_model,
@@ -408,8 +634,11 @@ class AceStepExtract:
                 context_latents,
             )
 
-        # Apply the temporary patch.
-        diffusion_model.prepare_condition = extract_prepare_condition
+        # Keep the override on this clone so ComfyUI manages its lifecycle.
+        patched_model.add_object_patch(
+            prepare_condition_patch,
+            extract_prepare_condition,
+        )
 
         # -----------------------------------------------------
         # Create empty diffusion latent
@@ -437,7 +666,6 @@ class AceStepExtract:
         # -----------------------------------------------------
 
         try:
-
             samples = comfy.sample.sample(
                 patched_model,
                 noise,
@@ -451,28 +679,38 @@ class AceStepExtract:
                 denoise=1.0,
                 seed=seed,
             )
-
-            print(
-                "[ACE DEBUG] Generated latent:",
-                tuple(samples.shape),
-                "mean:",
-                samples.float().mean().item(),
-                "std:",
-                samples.float().std().item(),
-                "max:",
-                samples.float().abs().max().item(),
-            )
-
         finally:
+            if diffusion_model.prepare_condition is extract_prepare_condition:
+                diffusion_model.prepare_condition = original_prepare_condition
 
-            # Restore original conditioning method.
-            diffusion_model.prepare_condition = original_prepare_condition
+            if prepare_condition_patch in model.object_patches:
+                patched_model.object_patches[prepare_condition_patch] = (
+                    model.object_patches[prepare_condition_patch]
+                )
+            else:
+                patched_model.object_patches.pop(prepare_condition_patch, None)
+
+        print(
+            "[ACE DEBUG] Generated latent:",
+            tuple(samples.shape),
+            "mean:",
+            samples.float().mean().item(),
+            "std:",
+            samples.float().std().item(),
+            "max:",
+            samples.float().abs().max().item(),
+        )
 
         # -----------------------------------------------------
         # Decode generated audio
         # -----------------------------------------------------
 
-        output_waveform = vae.decode(samples).movedim(-1, 1)
+        output_waveform = vae.decode_tiled(
+            samples,
+            tile_x=512,
+            tile_y=512,
+            overlap=64,
+        ).movedim(-1, 1)
 
         print_audio_level("Extracted output", output_waveform)
 
@@ -495,14 +733,80 @@ class AceStepExtract:
         return (result,)
 
 
+class AceStepPreviewAudio:
+    """Synchronizes preview playback and optionally peak-normalizes its output."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO",),
+                "normalize": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    RETURN_TYPES = ("AUDIO",)
+    RETURN_NAMES = ("audio",)
+    FUNCTION = "preview_audio"
+    OUTPUT_NODE = True
+    CATEGORY = "SBCODE/Audio"
+    DESCRIPTION = (
+        "Synchronizes playback across loaded preview nodes with per-track mute "
+        "and solo controls. The N toggle peak-normalizes playback, saved FLAC, "
+        "and the audio output on the next graph run."
+    )
+
+    def preview_audio(self, audio, normalize=False):
+        if not isinstance(audio, dict):
+            raise TypeError("Expected ComfyUI AUDIO dictionary.")
+
+        waveform = audio.get("waveform")
+        sample_rate = audio.get("sample_rate")
+        if waveform is None or sample_rate is None:
+            raise ValueError("Source audio is missing waveform or sample rate.")
+        if waveform.ndim != 3:
+            raise ValueError(
+                f"Expected waveform shape [B, C, T]. Received {waveform.shape}"
+            )
+        if waveform.shape[0] == 0 or waveform.shape[1] not in (1, 2):
+            raise ValueError("Preview audio must have a batch and one or two channels.")
+        if waveform.shape[2] == 0:
+            raise ValueError("Preview audio must contain at least one sample.")
+        if not isinstance(sample_rate, int) or sample_rate <= 0:
+            raise ValueError("Audio sample rate must be a positive integer.")
+
+        output_audio = audio
+        if normalize:
+            normalized_waveform = waveform.float()
+            peak = normalized_waveform.abs().amax(dim=(1, 2), keepdim=True)
+            gain = torch.where(
+                peak > 0,
+                NORMALIZATION_PEAK / peak.clamp_min(
+                    torch.finfo(normalized_waveform.dtype).tiny
+                ),
+                torch.ones_like(peak),
+            )
+            output_audio = {
+                **audio,
+                "waveform": normalized_waveform * gain,
+            }
+
+        preview = UI.PreviewAudio(output_audio).as_dict()
+        return {"ui": preview, "result": (output_audio,)}
+
+
 # -------------------------------------------------------------
 # ComfyUI node registration
 # -------------------------------------------------------------
 
 NODE_CLASS_MAPPINGS = {
     "AceStepExtract": AceStepExtract,
+    "AceStepPreviewAudio": AceStepPreviewAudio,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "AceStepExtract": "ACE-Step 1.5 Extract",
+    "AceStepPreviewAudio": "Synchronized Audio Preview",
 }
+
+WEB_DIRECTORY = "./web"
