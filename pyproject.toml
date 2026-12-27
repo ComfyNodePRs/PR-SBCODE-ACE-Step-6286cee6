@@ -1,14 +1,14 @@
 [project]
 name = "sbcode-ace-step"
 description = "SBCODE Nodes for ACE-Step"
-version = "1.0.1"
+version = "1.0.2"
 license = {file = "LICENSE"} 
 
 [project.urls]
-Repository = "https://github.com/Sean-Bradley/SBCODE ACE-Step"
+Repository = "https://github.com/Sean-Bradley/SBCODE-ACE-Step"
 #  Used by Comfy Registry https://registry.comfy.org
-Documentation = "https://github.com/Sean-Bradley/SBCODE ACE-Step/wiki"
-"Bug Tracker" = "https://github.com/Sean-Bradley/SBCODE ACE-Step/issues"
+Documentation = "https://github.com/Sean-Bradley/SBCODE-ACE-Step/wiki"
+"Bug Tracker" = "https://github.com/Sean-Bradley/SBCODE-ACE-Step/issues"
 
 [tool.comfy]
 PublisherId = "sbcode"
