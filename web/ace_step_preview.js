@@ -443,14 +443,7 @@ function createPreviewWidget(node) {
         updatePlayers();
     });
     soloButton.addEventListener("click", () => {
-        if (player.isSoloed()) {
-            player.setSoloed(false);
-        } else {
-            for (const other of previewPlayers) {
-                other.setSoloed(other === player);
-            }
-            player.setMuted(false);
-        }
+        player.setSoloed(!player.isSoloed());
         updatePlayers();
     });
     normalizeButton.addEventListener("click", () => {

@@ -342,6 +342,10 @@ class AceStepExtract:
                 "vae": ("VAE",),
                 "audio": ("AUDIO",),
                 "track": (TRACKS, {"default": "vocals"}),
+                #"extra_instructions": (
+                #    "STRING",
+                #    {"default": "", "multiline": True},
+                #),
                 "steps": (
                     "INT",
                     {
@@ -376,7 +380,18 @@ class AceStepExtract:
     FUNCTION = "extract"
     CATEGORY = "SBCODE/ACE-Step"
 
-    def extract(self, model, clip, vae, audio, track, steps, cfg, seed):
+    def extract(
+        self,
+        model,
+        clip,
+        vae,
+        audio,
+        track,
+        steps,
+        cfg,
+        seed,
+        #extra_instructions="",
+    ):
 
         print("[ACE-Step Extract] Starting extraction")
         diagnose_ace_clip(clip)
@@ -475,9 +490,9 @@ class AceStepExtract:
         # -----------------------------------------------------
 
         instruction = f"Extract the {track.upper()} track from the audio:"
-        #instruction = f"Extract the {track.upper()} track from the audio: Focus on the lead guitar, including feedback and sustained sliding notes."
-        #instruction = f"Extract the {track.upper()} track from the audio: Focus on the slide guitar, including bottleneck and sustained sliding notes."
-        #instruction = f"Extract only the {track.upper()} track from this audio and make everything else silent."
+        # if extra_instructions.strip():
+        #     instruction = f"{instruction[:-1]}. {extra_instructions}:"
+        #     print("[ACE-Step Extract] instructions:", instruction)
 
         tokens = clip.tokenize(
             "",
