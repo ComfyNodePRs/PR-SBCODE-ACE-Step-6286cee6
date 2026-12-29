@@ -14,6 +14,7 @@ the reference-audio conditioning path.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ import comfy.model_management
 import comfy.sample
 import folder_paths
 import server
+from comfy_extras.nodes_audio import load as load_audio_file
 from comfy_api.latest import IO, UI
 
 TRACKS = [
@@ -49,6 +51,7 @@ TRACKS = [
 NORMALIZATION_PEAK = 10 ** (-1 / 20)
 VAE_ENCODE_TILE_SIZE_SAMPLES = 256 * 2048
 VAE_ENCODE_TILE_OVERLAP_SAMPLES = 64 * 2048
+SUPPORTED_AUDIO_EXTENSIONS = {".mp3", ".mp4", ".wav", ".ogg", ".opus", ".flac"}
 
 
 def _normalize_preview_audio(source_path, output_path):
@@ -825,6 +828,115 @@ class AceStepPreviewAudio:
         return {"ui": preview, "result": (output_audio,)}
 
 
+class AceStepLoadAudio(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        input_dir = folder_paths.get_input_directory()
+        os.makedirs(input_dir, exist_ok=True)
+        files = sorted(
+            filename
+            for filename in os.listdir(input_dir)
+            if os.path.isfile(os.path.join(input_dir, filename))
+            and os.path.splitext(filename)[1].lower() in SUPPORTED_AUDIO_EXTENSIONS
+        )
+        return IO.Schema(
+            node_id="AceStepLoadAudio",
+            display_name="Load Audio (Crop)",
+            category="SBCODE/Audio",
+            description=(
+                "Upload or select an audio file, preview it, and crop it by "
+                "start time and duration. A duration of 0 uses the remaining audio. "
+                "Also outputs the duration of the resulting audio segment in seconds."
+            ),
+            inputs=[
+                IO.Combo.Input(
+                    "audio",
+                    options=files,
+                    display_name="Audio file",
+                    tooltip="Select an audio file or use the upload button below.",
+                ),
+                IO.Float.Input(
+                    "start_time",
+                    default=0.0,
+                    min=0.0,
+                    step=0.1,
+                    tooltip="Start position in seconds.",
+                ),
+                IO.Float.Input(
+                    "duration",
+                    default=0.0,
+                    min=0.0,
+                    step=0.1,
+                    tooltip="Crop duration in seconds; 0 uses the remaining audio.",
+                ),
+            ],
+            outputs=[
+                IO.Audio.Output(display_name="audio"),
+                IO.Float.Output(
+                    display_name="duration",
+                    tooltip="Duration of the resulting audio segment in seconds.",
+                ),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, audio: str, start_time: float, duration: float) -> IO.NodeOutput:
+        if not isinstance(audio, str) or not audio:
+            raise ValueError("Select an audio file.")
+
+        audio_path = folder_paths.get_annotated_filepath(audio)
+        if os.path.splitext(audio_path)[1].lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+            raise ValueError(
+                "Audio file must be an MP3, MP4, WAV, OGG, OPUS, or FLAC file."
+            )
+
+        for name, value in (("start_time", start_time), ("duration", duration)):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
+                raise ValueError(f"{name} must be a finite, non-negative number.")
+
+        waveform, sample_rate = load_audio_file(audio_path)
+        if waveform.ndim != 2 or waveform.shape[-1] == 0:
+            raise ValueError("Selected file does not contain decodable audio.")
+        if not isinstance(sample_rate, int) or sample_rate <= 0:
+            raise ValueError("Selected audio has an invalid sample rate.")
+
+        start_sample = round(start_time * sample_rate)
+        if start_sample >= waveform.shape[-1]:
+            raise ValueError("Start time is beyond the end of the audio.")
+
+        if duration == 0:
+            end_sample = waveform.shape[-1]
+        else:
+            end_sample = min(
+                waveform.shape[-1],
+                start_sample + round(duration * sample_rate),
+            )
+        if end_sample <= start_sample:
+            raise ValueError("Selected audio segment contains no samples.")
+
+        cropped_waveform = waveform[:, start_sample:end_sample].float().unsqueeze(0)
+        cropped_duration = (end_sample - start_sample) / sample_rate
+        return IO.NodeOutput(
+            {"waveform": cropped_waveform, "sample_rate": sample_rate},
+            cropped_duration,
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, audio: str, start_time: float, duration: float):
+        audio_path = folder_paths.get_annotated_filepath(audio)
+        digest = hashlib.sha256()
+        with open(audio_path, "rb") as audio_file:
+            for chunk in iter(lambda: audio_file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        digest.update(repr((start_time, duration)).encode("ascii"))
+        return digest.hexdigest()
+
+
 class AceStepMergeAudio(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -973,12 +1085,14 @@ class AceStepMergeAudio(IO.ComfyNode):
 
 NODE_CLASS_MAPPINGS = {
     "AceStepExtract": AceStepExtract,
+    "AceStepLoadAudio": AceStepLoadAudio,
     "AceStepPreviewAudio": AceStepPreviewAudio,
     "AceStepMergeAudio": AceStepMergeAudio,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "AceStepExtract": "ACE-Step 1.5 Extract",
+    "AceStepLoadAudio": "Load Audio (Crop)",
     "AceStepPreviewAudio": "Synchronized Audio Preview",
     "AceStepMergeAudio": "Merge Audio (Multi-Input)",
 }

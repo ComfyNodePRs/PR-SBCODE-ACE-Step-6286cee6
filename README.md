@@ -19,7 +19,8 @@ Note that there is quite a particular way of using these nodes, so do watch my t
 - Each preview has an **M** mute toggle and a **S** solo toggle;
 - The **N** toggle peak-normalizes playback to -1 dBFS and normalizes the node's
   audio output on the next graph run. When enabled, **Save FLAC** also saves a
-  normalized copy. Saved previews go to ComfyUI's `output/audio` folder with an
+  normalized copy.
+- Saved previews go to ComfyUI's `output/audio` folder with an
   automatically incremented `stem_N.flac` filename.
 
 ## **Merge Audio (Multi-Input)**
